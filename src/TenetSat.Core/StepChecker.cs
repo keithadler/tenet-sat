@@ -16,9 +16,12 @@ internal sealed class StepChecker
     private enum Hint { Unit, Conflict, Satisfied, Bad }
 
     private readonly ClauseDb _db;
-    private int[] _mark = new int[4096];   // _mark[code(lit)] == _gen  <=>  lit is true
-    private int _gen;
-    private int[] _trail = new int[256];   // codes assigned in the current step, in order
+    // The current assignment, one byte per variable: 0 unassigned, 1 the variable is true,
+    // 2 it is false. Every assigned variable is on the trail, and Check clears them from it at
+    // the start of each step. One byte per variable keeps the array in L1 for most formulas,
+    // and one load answers both "is l true" and "is l false".
+    private byte[] _val = new byte[4096];
+    private int[] _trail = new int[256];   // variables assigned in the current step, in order
     private int _trailLen;
     private readonly HashSet<long> _candidates = new();
 
@@ -27,24 +30,44 @@ internal sealed class StepChecker
 
     public StepChecker(ClauseDb db) => _db = db;
 
+    /// <summary>The literal's variable. Branchless: a literal's sign is close to random, so a
+    /// branch on it mispredicts often (it was the hottest spot in a one-thread profile).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int Code(int lit) => lit > 0 ? lit << 1 : (-lit << 1) | 1;
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool IsTrue(int lit)
+    private static int Var(int lit)
     {
-        int c = Code(lit);
-        var m = _mark;
-        return c < m.Length && m[c] == _gen;
+        int s = lit >> 31;
+        return (lit ^ s) - s;
     }
 
+    /// <summary>The value of <c>_val[Var(lit)]</c> that makes the literal true: 1 if positive, 2 if negative.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int TrueValue(int lit) => 1 + (int)((uint)lit >> 31);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int ValueOf(int v)
+    {
+        var a = _val;
+        return (uint)v < (uint)a.Length ? a[v] : 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool IsTrue(int lit) => ValueOf(Var(lit)) == TrueValue(lit);
+
+    /// <summary>Makes the literal true. Its variable must be unassigned or already have that value.</summary>
     private void Assign(int lit)
     {
-        int c = Code(lit);
-        if (c >= _mark.Length) Array.Resize(ref _mark, Math.Max(c + 1, _mark.Length * 2));
-        _mark[c] = _gen;
+        int v = Var(lit);
+        if (v >= _val.Length) Array.Resize(ref _val, Math.Max(v + 1, _val.Length * 2));
+        _val[v] = (byte)TrueValue(lit);
         if (_trailLen == _trail.Length) Array.Resize(ref _trail, _trailLen * 2);
-        _trail[_trailLen++] = c;
+        _trail[_trailLen++] = v;
+    }
+
+    private void Unassign(int downTo)
+    {
+        var a = _val;
+        var t = _trail;
+        while (_trailLen > downTo) a[t[--_trailLen]] = 0;
     }
 
     /// <summary>A clause usable by the step with this ID at this batch-local index, or null.</summary>
@@ -61,18 +84,28 @@ internal sealed class StepChecker
     {
         var c = LiveAt(hintId, stepId, stepIndex);
         if (c.IsNull) { Error = $"hint {hintId} is not a live clause"; return Hint.Bad; }
-        int unit = 0;
-        bool twoFree = false;
+        // Branchless: every hint has one unassigned literal at an unpredictable position, so a
+        // branch on "unassigned" mispredicted about once per hint. Masks are -1 (yes) or 0 (no).
+        int unit = 0;     // the first unassigned literal
+        int twoFree = 0;  // -1 once a second, different unassigned literal is seen
+        int sat = 0;      // -1 once a true literal is seen
         int len = c.Length;
         for (int k = 1; k < len; k++)
         {
             int l = c[k];
-            if (IsTrue(-l)) continue;
-            if (IsTrue(l)) return Hint.Satisfied; // adds nothing; skipping it cannot help a step pass
-            if (unit != 0 && unit != l) twoFree = true;
-            else unit = l;
+            int x = ValueOf(Var(l));                       // 0, 1 or 2
+            int free = (x - 1) >> 31;                      // x == 0
+            int d = x ^ TrueValue(l);                      // 0 iff l is true; 0..3
+            sat |= (d - 1) >> 31;
+            int haveUnit = (unit | -unit) >> 31;           // unit != 0
+            int diff = unit ^ l;
+            twoFree |= free & haveUnit & ((diff | -diff) >> 31);
+            unit |= l & free & ~haveUnit;
         }
-        if (twoFree) { Error = $"hint {hintId} is not unit"; return Hint.Bad; }
+        // A satisfied hint adds nothing; skipping it cannot help a step pass. It wins over
+        // twoFree, as when the loop returned at the first true literal.
+        if (sat != 0) return Hint.Satisfied;
+        if (twoFree != 0) { Error = $"hint {hintId} is not unit"; return Hint.Bad; }
         if (unit == 0) return Hint.Conflict;
         Assign(unit);
         return Hint.Unit;
@@ -80,8 +113,7 @@ internal sealed class StepChecker
 
     public bool Check(long id, Clause clause, ReadOnlySpan<long> hints, int stepIndex)
     {
-        if (++_gen == int.MaxValue) { Array.Clear(_mark); _gen = 1; }
-        _trailLen = 0;
+        Unassign(0); // the previous step's assignment, including one that returned early
 
         // Assume the negation of the clause. A tautology is trivially implied.
         for (int k = 1; k < clause.Length; k++)
@@ -153,7 +185,7 @@ internal sealed class StepChecker
             }
             if (!conflict) { Error = $"RAT candidate {cid}: hints do not reach a conflict"; return false; }
 
-            while (_trailLen > baseTrail) _mark[_trail[--_trailLen]] = 0;
+            Unassign(baseTrail);
         }
         return true;
     }

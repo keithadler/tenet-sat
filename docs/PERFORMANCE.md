@@ -139,6 +139,39 @@ Tried and not kept as defaults: reading the proof with file reads instead of a m
 transparent huge pages (fewer page faults, mixed timing); larger collector nurseries and fewer collector heaps
 (small and inconsistent effects once slabs were in).
 
+## Branch-free step checking (after the tables above)
+
+The tables above were measured before this change, on the AWS machine. This change was measured only on an Apple
+M2 Pro laptop (12 cores), on CaDiCaL proofs of the empty hexagon cubes (text LRAT, 75,109 variables). Best of 3,
+seconds, whole run.
+
+A one-thread profile (macOS `sample` with the .NET perf map) put about 78% of the CPU time in the step checker's
+inner loop, most of it on two branches: one on a literal's sign, which is close to random, and one on "is this
+literal unassigned", which comes true once per hint at an unpredictable position. Three changes in
+`StepChecker.cs` removed them:
+
+1. A literal's variable is computed without a branch.
+2. The assignment is one byte per variable (0 unassigned, 1 true, 2 false), cleared from the trail at each step,
+   instead of a generation stamp per literal. One load tells whether a literal is true or false, and the array
+   fits in L1.
+3. The hint loop is branch-free: it accumulates "found a true literal", "first unassigned literal" and "second
+   different unassigned literal" as masks and decides after the loop.
+
+| Proof (text LRAT) | 1 thread, before | 1 thread, after | 12 threads, before | 12 threads, after |
+|---|---:|---:|---:|---:|
+| 62454 (1.4 GB) | 7.55 | 5.97 | 1.09 | 0.95 |
+| 167502 (343 MB) | 1.86 | 1.52 | 0.42 | 0.40 |
+| 164749 (279 MB) | 1.51 | 1.25 | 0.38 | 0.37 |
+| 117066 (199 MB) | 1.14 | 0.95 | 0.27 | 0.26 |
+| taut (81 MB) | 0.59 | 0.59 | 0.16 | 0.16 |
+
+On one thread the check phase alone is 22 to 29% shorter on the four cube proofs (62454: 5.41 s to 3.84 s). With
+many threads the gain is small except on the largest proof. Parsing is now about 35% of a one-thread run, so it
+is the next place to look. lrat-trim was not rerun, so the one-core comparison above is unchanged.
+
+Checked: the 34 tests; all 13 cube proofs and taut verify at 12 threads; and `scripts/fuzz_vs_cake_lpr.py` on
+php9, r250 and cube 6024, 250 mutants each at 1 and 3 threads (1,500 runs), with no disagreement with cake_lpr.
+
 ## Correctness on the same data
 
 - **All 77 proofs** verify with the final build at 1 thread and at 64 threads (154 runs,
