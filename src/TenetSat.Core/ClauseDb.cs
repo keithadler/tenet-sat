@@ -125,6 +125,10 @@ public sealed class ClauseDb
 
     // Single-threaded adds go into a fixed-size slab that is registered when it is started.
     private const int SeqSlabInts = 1 << 22;
+    // Binary streaming sums four terms per iteration. Padding is invisible
+    // through Clause.Length and never exposed to the general step checker.
+    internal bool Streaming { get; init; }
+    internal int MaxVariable { get; private set; }
     private int[]? _seq;
     private int _seqIndex, _seqUsed;
 
@@ -167,10 +171,16 @@ public sealed class ClauseDb
     /// <summary>Single-threaded add of a clause given by its literals.</summary>
     public void Add(long id, ReadOnlySpan<int> literals)
     {
-        int need = literals.Length + 2;
-        if (_seq is null || _seqUsed + need > _seq.Length)
+        int padding = Streaming ? (-literals.Length & 3) : 0;
+        int need = checked(literals.Length + padding + 2);
+        if (_seq is null || need > _seq.Length - _seqUsed)
         {
-            _seq = new int[Math.Max(SeqSlabInts, need)];
+            // Smaller slabs let a sequential proof release deleted runs earlier.
+            const int streamInts = 1 << 18;
+            if (Streaming && _seq != null && _liveInSlab[_seqIndex << CounterShift] == 0)
+                _slabs[_seqIndex] = null;
+            _seq = Streaming ? (need <= streamInts ? TakeArray(streamInts) : new int[need])
+                             : new int[Math.Max(SeqSlabInts, need)];
             _seqUsed = 0;
             _seqIndex = RegisterSlab(_seq, 0);
         }
@@ -178,6 +188,13 @@ public sealed class ClauseDb
         _seq[off] = literals.Length + 1;
         _seq[off + 1] = Live;
         literals.CopyTo(_seq.AsSpan(off + 2));
+        if (Streaming)
+        {
+            _seq.AsSpan(off + 2 + literals.Length, padding).Clear();
+            int max = MaxVariable;
+            foreach (int lit in literals) max = Math.Max(max, Math.Abs(lit));
+            MaxVariable = max;
+        }
         _seqUsed += need;
         _liveInSlab[_seqIndex << CounterShift]++;
 

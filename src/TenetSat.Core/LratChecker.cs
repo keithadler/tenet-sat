@@ -6,7 +6,7 @@ namespace TenetSat;
 public sealed class CheckOptions
 {
     public int Threads { get; init; } = Math.Min(Environment.ProcessorCount, 64);
-    /// <summary>Proof bytes per batch. Large batches mean fewer synchronization points per proof.</summary>
+    /// <summary>Proof bytes per batch. Single-thread binary checking streams individual steps. Large batches mean fewer synchronization points per proof.</summary>
     public long BatchBytes { get; init; } = 1L << 30;
     /// <summary>
     /// Read text proofs with ordinary file reads into a reused buffer instead of through the
@@ -26,6 +26,8 @@ public sealed class CheckResult
     public long RatSteps { get; init; }
     public long PeakLiveClauses { get; init; }
     public bool Binary { get; init; }
+    /// <summary>CheckTime includes decoding and clause updates in streaming mode.</summary>
+    public bool Streaming { get; init; }
     public TimeSpan ParseTime { get; init; }
     public TimeSpan CheckTime { get; init; }
     /// <summary>Time registering additions, stamping deletions and dropping deleted clauses (parallel).</summary>
@@ -83,17 +85,37 @@ public static unsafe class LratChecker
         var parseTime = new Stopwatch();
         var checkTime = new Stopwatch();
 
-        var db = new ClauseDb();
+        using var proof = new MappedFile(lratPath);
+        byte* start = proof.Ptr;
+        long length = proof.Length;
+        bool binary = length > 0 && LratBinaryParser.LooksBinary(start, length);
+        var db = new ClauseDb { Streaming = binary && threads == 1 };
         bool sawEmpty;
         try { CnfParser.Load(cnfPath, db, threads, out sawEmpty); }
         catch (FormatException e) { return new CheckResult { Message = e.Message, TotalTime = total.Elapsed }; }
         long original = db.MaxId;
         var cnfTime = total.Elapsed;
 
-        using var proof = new MappedFile(lratPath);
-        byte* start = proof.Ptr;
-        long length = proof.Length;
-        bool binary = length > 0 && LratBinaryParser.LooksBinary(start, length);
+        if (binary && threads == 1)
+        {
+            var stream = new StreamingRup(db);
+            string? error = stream.Run(start, length);
+            bool accepted = error is null && (sawEmpty || stream.Empty);
+            return new CheckResult
+            {
+                Verified = accepted, Binary = true, Streaming = true, OriginalClauses = original,
+                Message = error ?? (accepted ? "verified by streaming binary LRAT" :
+                    "all steps check but the empty clause is never derived"),
+                Additions = stream.Adds, Deletions = stream.Deletes, RatSteps = stream.RatSteps,
+                PeakLiveClauses = db.PeakLiveCount, CnfTime = cnfTime,
+                CheckTime = total.Elapsed - cnfTime, TotalTime = total.Elapsed,
+                Gen0Collections = GC.CollectionCount(0) - gc0,
+                Gen1Collections = GC.CollectionCount(1) - gc1,
+                Gen2Collections = GC.CollectionCount(2) - gc2,
+                GcPause = GC.GetTotalPauseDuration() - gcPause,
+                SlabsRecycled = db.SlabsRecycled, SlabsReused = db.SlabsReused
+            };
+        }
 
         long lastId = original, additions = 0, deletions = 0, ratSteps = 0;
         string? failure = null;

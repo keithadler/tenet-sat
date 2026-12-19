@@ -20,7 +20,8 @@ t=1; counts=()
 while [ "$t" -lt "$cores" ]; do counts+=("$t"); t=$((t * 2)); done; counts+=("$cores")
 for t in "${counts[@]}"; do
   s=$(now); log=$("$here/tenetsat" check "$cnf" "$proof" --threads "$t" --batch-mb "$batch" || true); e=$(now)
-  line=$(echo "$log" | grep '^c parse')
+  # Single-thread binary LRAT combines parsing and registration into check time.
+  line=$(echo "$log" | sed -n -E '/^c parse [0-9]/p; s/^c streaming check .*\) ([0-9.]+)s .*/c check \1s/p')
   f() { echo "$line" | sed -E "s/.*$1 ([0-9.]+)s.*/\1/"; }
   echo "tenetsat,$t,$(echo "$e - $s" | bc),$(f parse),$(f register),$(f check),$(f sequential),$(echo "$log" | grep '^s ' | cut -c3-)" | tee -a "$out"
 done

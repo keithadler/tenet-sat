@@ -146,6 +146,7 @@ internal static unsafe class Scan
         while (p < end)
         {
             byte b = *p++;
+            if (shift == 63 && b > 1) return false; // only one payload bit remains
             value |= (ulong)(b & 0x7F) << shift;
             if ((b & 0x80) == 0) return true;
             shift += 7;

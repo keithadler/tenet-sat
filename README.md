@@ -4,10 +4,9 @@
 
 ### Check SAT proofs on every core at once
 
-**A parallel LRAT proof checker.** Give it a formula and a proof that the formula has no solution;
-it checks the proof with many threads, 4 to 19 times faster than the fastest existing checker on real proofs.
+**A parallel LRAT proof checker.** Check text or binary proofs across multiple cores, or stream a binary proof one step at a time with `--threads 1`.
 
-![tests](https://img.shields.io/badge/tests-32%20passing-1f6f43)
+![tests](https://img.shields.io/badge/tests-50%20passing-1f6f43)
 ![real proofs](https://img.shields.io/badge/real%20proofs-77%2F77%20verified-1f6f43)
 ![agrees with cake_lpr](https://img.shields.io/badge/agrees%20with%20cake__lpr-1600%20corrupted%20proofs-1f6f43)
 ![license](https://img.shields.io/badge/license-Apache--2.0-2b3f8f)
@@ -34,8 +33,26 @@ batch is checked in parallel.
 
 ## Results
 
-On six real proofs of SAT Competition 2023 problems, written by CaDiCaL (0.5 to 7.1 GB), on a 192-core AWS machine,
-with default settings. Seconds, lower is better.
+### Single-thread binary LRAT
+
+[LRAT-ISA](https://github.com/lammich/lrat_isa) was faster in all 12 timed pairs on three SAT Competition 2023 formulas.
+Both checkers verified the same CaDiCaL 3.1.0 binary proofs. Times below are median wall-clock seconds across
+four runs per checker, including startup and file I/O. Memory is median peak resident size in MiB.
+
+| Problem | Binary proof | tenet-sat | LRAT-ISA | tenet-sat MiB | LRAT-ISA MiB |
+|---|---:|---:|---:|---:|---:|
+| Equivalence checking (abe8) | 598 MB | 3.63 s | 3.06 s | 793 | 41 |
+| Hash-table safety (65b1) | 1.14 GB | 5.30 s | 4.33 s | 2,144 | 1,404 |
+| Argumentation (953e) | 2.61 GB | 18.23 s | 12.56 s | 2,585 | 160 |
+
+These runs used Apple Silicon, a .NET 11 Native AOT build of tenet-sat, and LRAT-ISA compiled with Apple clang.
+Peak resident size includes file-backed pages. Tenet-sat maps the proof into memory and LRAT-ISA reads it in blocks.
+All three proofs used RUP only. [Method, input hashes and raw measurements](bench-results/2026-12-19-binary-lrat/).
+
+### Multicore text LRAT
+
+An earlier experiment timed six CaDiCaL text proofs on a 192-core AWS machine. Tenet-sat used its default 64 threads.
+The table shows the best of three runs for tenet-sat and one run for each sequential checker, in seconds.
 
 | Proof | Size | **tenet-sat** | lrat-trim | lrat-check | cake_lpr (verified) | vs lrat-trim |
 |---|---:|---:|---:|---:|---:|---:|
@@ -72,15 +89,22 @@ error. The proof may be text or binary LRAT; the format is detected.
 | Option | Default | Meaning |
 |---|---|---|
 | `--threads N` | all cores, at most 64 | worker threads. On a 2 x 96-core machine 48 to 64 was fastest and 192 about 2x slower ([details](docs/PERFORMANCE.md#threads)); try a few values on yours |
-| `--batch-mb M` | 1024 | proof bytes per batch. Memory grows with it; below 256 every phase is slower |
+| `--batch-mb M` | 1024 | batch size in MiB for text or multithreaded binary proofs. Single-thread binary checks ignore this option |
 | `--read` | off | read text proofs with file reads instead of a memory map. No faster in any test here; kept for systems where mapping large files is slow |
 
-The `c` lines say where the time went: `parse`, `register` (adding clauses, stamping deletions, dropping deleted
+For batch checks the `c` lines report `parse`, `register` (adding clauses, stamping deletions, dropping deleted
 clauses), `check`, `sequential` (per-batch bookkeeping on one thread) and `cnf` (loading the formula), then
 garbage-collector counts and pause time. Wall-clock time also includes starting the process and returning memory
 at exit, about 0.3 to 0.7 s on the largest proofs.
 
-**Getting a proof.** CaDiCaL writes LRAT directly:
+To generate and check a streaming binary proof, run
+
+```bash
+cadical --lrat formula.cnf proof.blrat
+dotnet src/TenetSat/bin/Release/net10.0/tenetsat.dll check formula.cnf proof.blrat --threads 1
+```
+
+CaDiCaL exits with code 20 for UNSAT. For a text proof, run
 
 ```bash
 cadical --lrat --no-binary formula.cnf proof.lrat
@@ -101,7 +125,13 @@ The formula is loaded in parallel: the file is cut at line starts, the pieces ar
 clause that runs across a cut is joined back together. Anything unusual (a comment at a cut, the SATLIB `%`
 end marker, malformed input) falls back to the sequential loader, so results and messages are the same.
 
-The proof is memory-mapped and consumed in batches (1 GB by default). For each batch:
+With **binary LRAT and one thread**, tenet-sat reads steps in proof order from a memory map and applies deletions
+immediately. It checks ordinary RUP hints as it decodes them. RAT steps, ambiguous hints and very large variable
+IDs use the general step checker within the same stream. Buffers grow with the step, and the clause store can
+reuse storage after every clause in a slab has been deleted. The CLI reports decoding and registration as part
+of the streaming check time.
+
+Text proofs and multithreaded binary proofs use batches (1 GiB by default). Each batch goes through four phases.
 
 1. **Parse**, in parallel. Text proofs are split at line boundaries. Binary proofs have none, so chunk starts are guessed and then confirmed.
 2. **Register.** Additions go into the clause store, and each deleted clause is stamped with the index of the earliest step that deletes it. Parallel: clause IDs are distinct, and because IDs increase through the proof, "was this clause added before this deletion" is a comparison of IDs.
@@ -137,9 +167,11 @@ more time than parsing.
 dotnet test -c Release
 ```
 
-32 tests, including a fuzz comparison against an independent reference checker written for the tests, a check that
-the parallel formula loader matches the sequential one on awkward input (clauses split across lines, comments,
-malformed files), and a check that `--read` and the memory map give the same verdict and message on every test.
+The 50 tests include an independent reference checker, parallel CNF parsing, and 500 comparisons between
+streaming and batch verification. Streaming tests cover long clauses, sparse variables, deletions, RAT,
+truncated proofs and overflowing varints. Both native checkers also returned the expected verdicts on
+[48 additional cases](bench-results/2026-12-19-binary-lrat/differential.csv).
+
 `scripts/fuzz_vs_cake_lpr.py` (text) and `scripts/fuzz_binary_vs_cake_lpr.py` (binary) compare against cake_lpr on
 corrupted proofs; `scripts/small_instances.py` writes the two small formulas they use. The binary fuzzer corrupts
 decoded steps, flips bits, truncates and repeats steps, and checks each mutant at 1 and 8 threads with 1 MB and
@@ -152,8 +184,7 @@ decoded steps, flips bits, truncates and repeats steps, and checks each mutant a
 - **Not faster on one core.** Its advantage is parallelism.
 - **Not scaling past one processor yet.** On a 2 x 96-core machine it peaks at 48 to 64 threads. Going further
   would need each processor to keep the clauses it parsed.
-- **Measured on one machine and one solver.** Six proofs were timed; other solvers, binary LRAT and other hardware
-  were not.
+- **Limited benchmark coverage.** Both experiments used CaDiCaL. The machines, formats and timing methods differ, so the two tables cannot measure parallel speedup.
 - **Checking is rarely the slowest part of the pipeline.** Solving took up to 15 minutes per problem here; checking
   takes seconds. It matters most for very large proofs.
 

@@ -35,7 +35,10 @@ try
             Console.WriteLine($"c additions         {r.Additions} ({r.RatSteps} RAT)");
             Console.WriteLine($"c deletion steps    {r.Deletions}");
             Console.WriteLine($"c peak live clauses {r.PeakLiveClauses}");
-            Console.WriteLine($"c parse {r.ParseTime.TotalSeconds:F3}s  register {r.RegisterTime.TotalSeconds:F3}s  check {r.CheckTime.TotalSeconds:F3}s  sequential {r.SequentialTime.TotalSeconds:F3}s  cnf {r.CnfTime.TotalSeconds:F3}s  total {r.TotalTime.TotalSeconds:F3}s");
+            if (r.Streaming)
+                Console.WriteLine($"c streaming check (including parse and register) {r.CheckTime.TotalSeconds:F3}s  cnf {r.CnfTime.TotalSeconds:F3}s  total {r.TotalTime.TotalSeconds:F3}s");
+            else
+                Console.WriteLine($"c parse {r.ParseTime.TotalSeconds:F3}s  register {r.RegisterTime.TotalSeconds:F3}s  check {r.CheckTime.TotalSeconds:F3}s  sequential {r.SequentialTime.TotalSeconds:F3}s  cnf {r.CnfTime.TotalSeconds:F3}s  total {r.TotalTime.TotalSeconds:F3}s");
             Console.WriteLine($"c gc {r.Gen0Collections}/{r.Gen1Collections}/{r.Gen2Collections} collections (gen 0/1/2), paused {r.GcPause.TotalSeconds:F3}s");
             Console.WriteLine($"c parse: alloc (one thread) {r.ParseAllocThreadSeconds:F2}s, parse thread-seconds {r.ParseWorkThreadSeconds:F2}; lock contentions {r.LockContentions}; slabs recycled {r.SlabsRecycled}, reused {r.SlabsReused}");
             if (r.Binary) Console.WriteLine($"c binary reparses   {r.BinaryReparses}");
