@@ -98,8 +98,9 @@ public static unsafe class LratChecker
 
         if (binary && threads == 1)
         {
+            db.OriginalLimit = original;
             var stream = new StreamingRup(db);
-            string? error = stream.Run(start, length);
+            string? error = stream.Run(proof);
             bool accepted = error is null && (sawEmpty || stream.Empty);
             return new CheckResult
             {

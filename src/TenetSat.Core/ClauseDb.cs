@@ -128,6 +128,10 @@ public sealed class ClauseDb
     // Binary streaming sums four terms per iteration. Padding is invisible
     // through Clause.Length and never exposed to the general step checker.
     internal bool Streaming { get; init; }
+    // Padded size classes for learned clauses. Slab indices are never reused,
+    // so a freed slab invalidates its cached handles without a list traversal.
+    private readonly Stack<long>?[] _slots = new Stack<long>?[65];
+    internal long OriginalLimit = long.MaxValue;
     internal int MaxVariable { get; private set; }
     private int[]? _seq;
     private int _seqIndex, _seqUsed;
@@ -139,17 +143,38 @@ public sealed class ClauseDb
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Clause Get(long id)
     {
-        if (id <= 0) return default;
+        long h = Lookup(id);
+        return h == 0 ? default : View(h);
+    }
+
+    // Negative entries hold two signed literals directly in the ID page.
+    // The first fits in 31 signed bits (Scan.MaxVar), leaving the sign tag.
+    // Positive entries are slab handles, zero means absent.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int First(long h) => (int)(h >> 32) << 1 >> 1;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal long Lookup(long id)
+    {
+        if (id <= 0) return 0;
         long p = id >> PageBits;
         var pages = _pages;
-        if (p >= pages.Length) return default;
+        if (p >= pages.Length) return 0;
         var page = pages[p];
-        if (page is null) return default;
-        long h = page[(int)(id & PageMask)];
-        if (h == 0) return default;
+        return page is null ? 0 : page[(int)(id & PageMask)];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal Clause View(long h)
+    {
+        // Only the general checker needs a stamped view of inline clauses.
+        if (h < 0) return Expand(h);
         var slab = _slabs[(int)(h >> 32) - 1];
         return slab is null ? default : new Clause(slab, (int)h);
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Clause Expand(long h) => new(new int[] { 3, Live, First(h), (int)h }, 0);
 
     /// <summary>
     /// Single-threaded. Makes <paramref name="data"/> a slab holding <paramref name="clauses"/>
@@ -171,8 +196,28 @@ public sealed class ClauseDb
     /// <summary>Single-threaded add of a clause given by its literals.</summary>
     public void Add(long id, ReadOnlySpan<int> literals)
     {
+        if (Streaming && literals.Length == 2)
+        {
+            int a = literals[0], b = literals[1];
+            MaxVariable = Math.Max(MaxVariable, Math.Max(Math.Abs(a), Math.Abs(b)));
+            SetEntry(id, long.MinValue | ((long)a << 32) | (uint)b);
+            return;
+        }
         int padding = Streaming ? (-literals.Length & 3) : 0;
         int need = checked(literals.Length + padding + 2);
+        int bin = (need - 2) >> 2;
+        if (id > OriginalLimit && bin < _slots.Length && _slots[bin] is { } slots)
+        {
+            while (slots.TryPop(out long h))
+            {
+                int si = (int)(h >> 32) - 1;
+                if (_slabs[si] is { } storage)
+                {
+                    Store(id, literals, padding, si, storage, (int)h);
+                    return;
+                }
+            }
+        }
         if (_seq is null || need > _seq.Length - _seqUsed)
         {
             // Smaller slabs let a sequential proof release deleted runs earlier.
@@ -184,20 +229,38 @@ public sealed class ClauseDb
             _seqUsed = 0;
             _seqIndex = RegisterSlab(_seq, 0);
         }
-        int off = _seqUsed;
-        _seq[off] = literals.Length + 1;
-        _seq[off + 1] = Live;
-        literals.CopyTo(_seq.AsSpan(off + 2));
+        Store(id, literals, padding, _seqIndex, _seq, _seqUsed);
+        _seqUsed += need;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Store(long id, ReadOnlySpan<int> literals, int padding, int si, int[] storage, int off)
+    {
+        storage[off] = literals.Length + 1;
+        storage[off + 1] = Live;
+        var dest = storage.AsSpan(off + 2, literals.Length);
         if (Streaming)
         {
-            _seq.AsSpan(off + 2 + literals.Length, padding).Clear();
             int max = MaxVariable;
-            foreach (int lit in literals) max = Math.Max(max, Math.Abs(lit));
+            for (int j = 0; j < literals.Length; j++)
+            {
+                int lit = literals[j];
+                dest[j] = lit;
+                max = Math.Max(max, Math.Abs(lit));
+            }
             MaxVariable = max;
+            storage.AsSpan(off + 2 + literals.Length, padding).Clear();
         }
-        _seqUsed += need;
-        _liveInSlab[_seqIndex << CounterShift]++;
+        else literals.CopyTo(dest);
 
+        _liveInSlab[si << CounterShift]++;
+
+        SetEntry(id, Handle(si, off));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void SetEntry(long id, long entry)
+    {
         EnsureCapacity(id);
         var page = _pages[id >> PageBits] ??= new long[PageSize];
         int i = (int)(id & PageMask);
@@ -206,8 +269,8 @@ public sealed class ClauseDb
             _liveInPage[(id >> PageBits) << CounterShift]++;
             if (++LiveCount > PeakLiveCount) PeakLiveCount = LiveCount;
         }
-        else ReleaseFromSlab(page[i]);
-        page[i] = Handle(_seqIndex, off);
+        else if (page[i] > 0) ReleaseFromSlab(page[i]);
+        page[i] = entry;
     }
 
     public void Remove(long id)
@@ -222,7 +285,17 @@ public sealed class ClauseDb
         if (h == 0) return;
         page[i] = 0;
         LiveCount--;
-        ReleaseFromSlab(h);
+        if (h > 0 && id > OriginalLimit)
+        {
+            int[] slab = _slabs[(int)(h >> 32) - 1]!;
+            int bin = (slab[(int)h] + 2) >> 2;
+            if (bin < _slots.Length)
+            {
+                var slots = _slots[bin] ??= new Stack<long>();
+                if (slots.Count < 16384) slots.Push(h);
+            }
+        }
+        if (h > 0) ReleaseFromSlab(h);
         if (--_liveInPage[p << CounterShift] == 0) _pages[p] = null;
     }
 
@@ -288,7 +361,9 @@ public sealed class ClauseDb
     {
         int si = (int)(h >> 32) - 1;
         // The single-threaded slab still being filled is never dropped.
-        if (Interlocked.Decrement(ref _liveInSlab[si << CounterShift]) == 0 && !(si == _seqIndex && _seq is not null))
+        ref int count = ref _liveInSlab[si << CounterShift];
+        int remaining = Streaming ? --count : Interlocked.Decrement(ref count);
+        if (remaining == 0 && !(si == _seqIndex && _seq is not null))
         {
             // Nothing can reach this slab any more: every handle into it has been removed.
             var dead = Interlocked.Exchange(ref _slabs[si], null);
@@ -333,9 +408,8 @@ public sealed class ClauseDb
                 if (h == 0) continue;
                 long id = baseId + i;
                 if (id >= idLimit) return true;
-                var slab = _slabs[(int)(h >> 32) - 1];
-                if (slab is null) continue;
-                if (!predicate(id, new Clause(slab, (int)h))) return false;
+                var clause = View(h);
+                if (!clause.IsNull && !predicate(id, clause)) return false;
             }
         }
         return true;

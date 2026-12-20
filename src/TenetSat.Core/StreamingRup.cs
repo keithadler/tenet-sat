@@ -6,12 +6,12 @@ namespace TenetSat;
 /// ClauseDb retains the live clauses and applies deletions immediately.</summary>
 internal sealed unsafe class StreamingRup(ClauseDb db)
 {
-    // Each free literal contributes Free plus its signed 32-bit representation.
-    // False contributes 0, true contributes 2*Free. Even int.MaxValue terms fit
-    // in ulong. Only a unit can have a sum in [Free,2*Free). Ambiguous sums
-    // (duplicates, satisfied hints etc.) are checked by the full step checker.
-    private const ulong Free = 1UL << 32;
-    private ulong[] _values = [];
+    // With B = 2^24 and |lit| <= B/2, a free term is in [2.5B, 3.5B].
+    // False contributes zero, true contributes 4B, two free terms at least 5B.
+    // Four terms fit in uint and the sum over any clause fits in ulong.
+    private const int Bias = 3 << 24;
+    private const uint True = 4u << 24;
+    private uint[] _values = [];
     private int _center;
     private int[] _trail = new int[256];
     private int _count;
@@ -20,15 +20,15 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
     public long Adds, Deletes;
     public bool Empty;
 
-    private static ulong Unknown(int lit) => Free + unchecked((uint)lit);
+    private static uint Unknown(int lit) => (uint)(Bias + lit);
 
     // The dense table is a cache. For sparse/high variables use StepChecker's
-    // ordinary per-variable representation instead of allocating two ulong entries.
+    // ordinary per-variable representation instead of allocating two uint entries.
     private bool Grow(int v)
     {
         if (v >= 1 << 23) return false;
         int center = Math.Max(1024, (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)v + 1));
-        var values = GC.AllocateUninitializedArray<ulong>(2 * center + 1);
+        var values = GC.AllocateUninitializedArray<uint>(2 * center + 1);
         for (int i = 0; i < values.Length; i++) values[i] = Unknown(i - center);
         values[center] = 0; // neutral padding
         _values = values;
@@ -38,12 +38,12 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void Assign(int lit)
+    private void Assign(int lit, ref uint zero)
     {
         if (_count == _trail.Length) Array.Resize(ref _trail, _count * 2);
         _trail[_count++] = lit;
-        _values[_center + lit] = 2 * Free;
-        _values[_center - lit] = 0;
+        Unsafe.Add(ref zero, lit) = True;
+        Unsafe.Add(ref zero, -lit) = 0;
     }
 
     private bool Rup(ReadOnlySpan<int> clause, ref byte* cursor, byte* end)
@@ -53,16 +53,20 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
         byte* p = cursor;
         var a = _values;
         int mid = _center;
-        while (_count > 0)
+        // Add tracks every literal before Rup starts. The table covers
+        // [-MaxVariable, MaxVariable], including the zero padding.
+        ref uint zero = ref a[mid];
+        for (int i = 0; i < _count; i++)
         {
-            int l = _trail[--_count];
-            a[mid + l] = Unknown(l);
-            a[mid - l] = Unknown(-l);
+            int l = _trail[i];
+            Unsafe.Add(ref zero, l) = Unknown(l);
+            Unsafe.Add(ref zero, -l) = Unknown(-l);
         }
+        _count = 0;
         foreach (int l in clause)
         {
-            if (a[mid + l] == 2 * Free) goto Proven; // tautology
-            Assign(-l);
+            if (a[mid + l] == True) goto Proven; // tautology
+            Assign(-l, ref zero);
         }
         for (;;)
         {
@@ -70,22 +74,45 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
             if (raw == 0 || (raw & 1) != 0) return false;
             long id = (long)(raw >> 1);
             if (id >= db.MaxId) return false;
-            var c = db.Get(id);
+            long entry = db.Lookup(id);
+            if (entry < 0)
+            {
+                uint left = a[mid + ClauseDb.First(entry)], right = a[mid + (int)entry];
+                uint pair = left + right;
+                if (pair == 0) goto Proven;
+                if (pair < True) Assign((int)pair - Bias, ref zero);
+                else if (left != True && right != True) return false;
+                continue;
+            }
+            if (entry == 0) return false;
+            var c = db.View(entry);
             if (c.IsNull) return false;
             ulong sum = 0;
             int len = c.Length - 1;
-            var lits = c.Slab!.AsSpan(c.Off + 2, (len + 3) & ~3);
+            // Streaming slabs pad to four terms, so the tail needs no branches.
+            ref int first = ref c.Slab![c.Off];
             for (int j = 0; j < len; j += 4)
-                sum += a[mid + lits[j]] + a[mid + lits[j + 1]] +
-                       a[mid + lits[j + 2]] + a[mid + lits[j + 3]];
+                sum += Unsafe.Add(ref zero, Unsafe.Add(ref first, j + 2)) +
+                       Unsafe.Add(ref zero, Unsafe.Add(ref first, j + 3)) +
+                       Unsafe.Add(ref zero, Unsafe.Add(ref first, j + 4)) +
+                       Unsafe.Add(ref zero, Unsafe.Add(ref first, j + 5));
             if (sum == 0) goto Proven;
-            if (sum >= 2 * Free) return false;
-            Assign(unchecked((int)sum));
+            if (sum >= True)
+            {
+                // A satisfied hint is a no-op. Avoid replaying its entire prefix.
+                bool satisfied = false;
+                for (int j = 0; j < len; j++)
+                    if (a[mid + c[j + 1]] == True) { satisfied = true; break; }
+                if (satisfied) continue;
+                return false;
+            }
+            Assign((int)sum - Bias, ref zero);
         }
     Proven:
         // Even unused hints after a conflict must be structurally well formed.
         while (true)
         {
+            if (p < end && *p == 0) { p++; break; }
             ulong raw = Read(ref p, end);
             if (raw == 0) break;
             if (raw == 1) throw new FormatException();
@@ -114,15 +141,51 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
         return x;
     }
 
-    public string? Run(byte* start, long size)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong Literal(ref byte* p, byte* end)
     {
-        byte* p = start, end = start + size;
+        if (BitConverter.IsLittleEndian && end - p >= 4)
+        {
+            uint w = Unsafe.ReadUnaligned<uint>(p);
+            if ((w & 0x8080) != 0x8080)
+            {
+                int more = (int)((w >> 7) & 1);
+                p += more + 1;
+                return (w & 127) | ((w >> 1) & 0x3f80 & (uint)-more);
+            }
+            // Two continuation bytes imply at least three bytes. A fourth
+            // continuation bit requires the full, bounds-checked decoder.
+            if ((w & 0x80800000) != 0x80800000)
+            {
+                int more = (int)((w >> 23) & 1);
+                p += more + 3;
+                return (w & 127) | ((w >> 1) & 0x3f80) |
+                    ((w >> 2) & 0x1fc000) | ((w >> 3) & 0xfe00000 & (uint)-more);
+            }
+        }
+        return Read(ref p, end);
+    }
+
+    public string? Run(MappedFile proof)
+    {
+        const long window = 16L << 20;
+        long consumed = 0;
+        byte* start = proof.Ptr, p = start, end = start + proof.Length;
         int[] clause = new int[128];
         long[] hints = new long[256];
         try
         {
             while (p < end)
             {
+                // Remap only between complete steps. A long step may exceed the
+                // window and its hints may be reread before the view is released.
+                if (p - start >= window)
+                {
+                    consumed += p - start;
+                    proof.MapRemaining(consumed);
+                    start = p = proof.Ptr;
+                    end = start + (proof.Length - consumed);
+                }
                 int tag = *p++;
                 ulong x;
                 if (tag == 'd')
@@ -141,7 +204,7 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
                 long id = (long)(x >> 1);
                 if (id <= db.MaxId) return $"step {id}: clause IDs must strictly increase (previous was {db.MaxId})";
                 int n = 0, m = 0;
-                while ((x = Read(ref p, end)) != 0)
+                while ((x = Literal(ref p, end)) != 0)
                 {
                     if (x < 2 || x >> 1 > Scan.MaxVar) throw new FormatException();
                     if (n == clause.Length) Array.Resize(ref clause, checked(n * 2));
@@ -170,6 +233,6 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
             }
             return null;
         }
-        catch (FormatException) { return $"malformed binary LRAT near byte {p - start}"; }
+        catch (FormatException) { return $"malformed binary LRAT near byte {consumed + (p - start)}"; }
     }
 }

@@ -101,4 +101,102 @@ public class StreamingTests
             d.File("p", malformed), new CheckOptions { Threads = 1 });
         Assert.False(r.Verified);
     }
+
+    [Fact]
+    public void StreamingRemapsAfterLongStepAndReportsAbsoluteOffset()
+    {
+        using var d = new TempDir();
+        var formula = d.File("f", "p cnf 1 2\n1 0\n-1 0\n");
+        // Delete a missing ID repeatedly. The next step begins off a page boundary.
+        var final = Gen.ToBinaryLrat("3 0 1 2 0\n");
+        int offset = (16 << 20) + 3;
+        var data = new byte[offset + final.Length];
+        data[0] = (byte)'d';
+        Array.Fill(data, (byte)6, 1, offset - 2);
+        final.CopyTo(data, offset);
+        CheckResult Check() => LratChecker.Check(formula, d.File("p", data),
+            new CheckOptions { Threads = 1 });
+        Assert.True(Check().Verified);
+        data[offset] = (byte)'!';
+        var bad = Check();
+        Assert.False(bad.Verified);
+        Assert.Contains($"byte {offset + 1}", bad.Message);
+    }
+
+    [Fact]
+    public void ReusedSlotsClearPaddingAndDoNotReviveDeletedIds()
+    {
+        using var d = new TempDir();
+        var f = d.File("f", "p cnf 4 2\n1 0\n-1 0\n");
+        const string prefix = "3 1 2 3 4 0 1 0\n3 d 3 0\n4 1 0 1 0\n";
+        bool Check(int id) => LratChecker.Check(f,
+            d.File("p", Gen.ToBinaryLrat(prefix + $"5 0 {id} 2 0\n")),
+            new CheckOptions { Threads = 1 }).Verified;
+        Assert.True(Check(4));
+        Assert.False(Check(3));
+    }
+
+    [Theory]
+    [InlineData(8388607)]
+    [InlineData(-8388607)]
+    public void DenseAssignmentBoundary(int lit)
+    {
+        using var d = new TempDir();
+        var f = d.File("f", $"p cnf 8388607 3\n{lit} 0\n{lit} 1 2 0\n{-lit} 0\n");
+        var r = LratChecker.Check(f, d.File("p", Gen.ToBinaryLrat("4 0 1 2 3 0\n")),
+            new CheckOptions { Threads = 1 });
+        Assert.True(r.Verified, r.Message);
+    }
+
+    [Theory]
+    [InlineData(63)]
+    [InlineData(-64)]
+    [InlineData(8191)]
+    [InlineData(-8192)]
+    [InlineData(1048575)]
+    [InlineData(-1048576)]
+    [InlineData(134217728)]
+    public void LearnedLiteralDecoderBoundaries(int lit)
+    {
+        using var d = new TempDir();
+        // Assume -lit, forcing the matching original unit to conflict.
+        // The second step needs the learned clause with its original sign.
+        var f = d.File("f", $"p cnf {Math.Abs(lit)} 2\n{lit} 0\n{-lit} 0\n");
+        foreach (int l in new[] { lit, -lit })
+        {
+            var bytes = Gen.ToBinaryLrat($"3 {l} 0 1 0\n4 0 3 2 0\n");
+            var r = LratChecker.Check(f, d.File("p", bytes), new CheckOptions { Threads = 1 });
+            Assert.Equal(l == lit, r.Verified);
+        }
+    }
+
+    [Theory]
+    [InlineData(1, 2)]
+    [InlineData(1, -2)]
+    [InlineData(-1, 2)]
+    [InlineData(-1, -2)]
+    [InlineData(-8388608, 2)]
+    public void InlinePairsPreserveSignsAndDeletion(int a, int b)
+    {
+        using var d = new TempDir();
+        var f = d.File("f", $"p cnf {Math.Max(2, Math.Abs(a))} 3\n{a} {b} 0\n{-a} 0\n{-b} 0\n");
+        bool Check(string proof) => LratChecker.Check(f, d.File("p", Gen.ToBinaryLrat(proof)),
+            new CheckOptions { Threads = 1 }).Verified;
+        Assert.True(Check("4 0 2 1 3 0\n"));
+        Assert.True(Check("4 0 3 1 2 0\n"));
+        Assert.False(Check("3 d 1 1 0\n4 0 2 1 3 0\n"));
+        Assert.False(Check("4 0 1 2 3 0\n"));
+    }
+
+    [Fact]
+    public void InlineLearnedPairDoesNotSurviveDeletion()
+    {
+        using var d = new TempDir();
+        var f = d.File("f", "p cnf 2 3\n1 0\n-1 0\n2 0\n");
+        bool Check(string steps) => LratChecker.Check(f,
+            d.File("p", Gen.ToBinaryLrat($"4 1 -2 0 1 0\n{steps}5 0 3 4 2 0\n")),
+            new CheckOptions { Threads = 1 }).Verified;
+        Assert.True(Check(""));
+        Assert.False(Check("4 d 4 0\n"));
+    }
 }
