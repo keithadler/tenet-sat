@@ -46,7 +46,13 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
         Unsafe.Add(ref zero, -lit) = 0;
     }
 
-    private bool Rup(ReadOnlySpan<int> clause, ref byte* cursor, byte* end)
+    // Select once per step. Value-type specialization keeps the choice
+    // outside the hot loop, including when learned variables grow the table.
+    private readonly struct Direct { }
+    private readonly struct Lookahead { }
+    private const int LookaheadMaxVariable = (1 << 17) - 1; // ~1 MiB centered table
+
+    private bool Rup<TMode>(ReadOnlySpan<int> clause, ref byte* cursor, byte* end) where TMode : struct
     {
         if ((_values.Length == 0 || db.MaxVariable > _center) && !Grow(db.MaxVariable))
             return false;
@@ -68,13 +74,17 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
             if (a[mid + l] == True) goto Proven; // tautology
             Assign(-l, ref zero);
         }
-        for (;;)
+        // Resolve one clause ahead so its lookup can overlap propagation.
+        // Keep p just past the current hint for the conflict tail parser.
+        bool ahead = typeof(TMode) == typeof(Lookahead);
+        long entry = ahead ? Resolve(Read(ref p, end)) : 0;
+        byte* after = p;
+        for (long next = 0; ; entry = next, p = after)
         {
-            ulong raw = Read(ref p, end);
-            if (raw == 0 || (raw & 1) != 0) return false;
-            long id = (long)(raw >> 1);
-            if (id >= db.MaxId) return false;
-            long entry = db.Lookup(id);
+            if (!ahead) entry = Resolve(Read(ref after, end));
+            if (entry == 0) return false;
+            if (ahead) next = Resolve(Read(ref after, end));
+            else p = after;
             if (entry < 0)
             {
                 uint left = a[mid + ClauseDb.First(entry)], right = a[mid + (int)entry];
@@ -84,7 +94,6 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
                 else if (left != True && right != True) return false;
                 continue;
             }
-            if (entry == 0) return false;
             var c = db.View(entry);
             if (c.IsNull) return false;
             ulong sum = 0;
@@ -120,6 +129,13 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
         }
         cursor = p;
         return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private long Resolve(ulong raw)
+    {
+        long id = (long)(raw >> 1);
+        return (raw & 1) == 0 && id > 0 && id < db.MaxId ? db.Lookup(id) : 0;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -215,7 +231,9 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
                 // Only the full checker needs to materialize hints. Both paths
                 // reject references to the newly added clause by ID.
                 db.Add(id, lits);
-                bool ok = Rup(lits, ref p, end);
+                bool ok = db.MaxVariable <= LookaheadMaxVariable
+                    ? Rup<Lookahead>(lits, ref p, end)
+                    : Rup<Direct>(lits, ref p, end);
                 Adds++;
                 if (!ok)
                 {

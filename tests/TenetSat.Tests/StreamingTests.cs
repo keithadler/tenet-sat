@@ -199,4 +199,21 @@ public class StreamingTests
         Assert.True(Check(""));
         Assert.False(Check("4 d 4 0\n"));
     }
+
+    [Theory]
+    [InlineData(131071)]
+    [InlineData(131072)]
+    public void HintModeHandlesGrowthAndConflictTails(int v)
+    {
+        using var d = new TempDir();
+        var f = d.File("f", $"p cnf {v} 2\n1 0\n-1 0\n");
+        bool Check(byte[] bytes) => LratChecker.Check(f, d.File("p", bytes),
+            new CheckOptions { Threads = 1 }).Verified;
+        string prefix = $"3 1 0 1 2 0\n4 1 {v} 0 3 0\n";
+        Assert.True(Check(Gen.ToBinaryLrat(prefix + "5 0 3 2 1 0\n")));
+        Assert.False(Check(Gen.ToBinaryLrat(prefix + "5 0 3 5 2 0\n")));
+        var proof = Gen.ToBinaryLrat(prefix + "5 0 3 2 0\n");
+        proof[^1] = 0x80;
+        Assert.False(Check(proof));
+    }
 }
