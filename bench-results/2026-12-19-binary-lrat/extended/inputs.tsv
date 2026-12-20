@@ -1,0 +1,6 @@
+57c3	57c305967b30c503da1737258e6cc7e5	miter	6s20-sc2013.cnf.xz
+2ef0	2ef023ae6c46e4415734f9349a36d678	hardware-verification	velev-pipe-o-uns-1.0-7.cnf.xz
+a552	a552a058e6376a36b1f1b2724f228364	hardware-verification	IBM_FV_2004_rule_batch_1_31_1_SAT_dat.k40.debugged.cnf.xz
+3ff1	3ff114cc7bee4f39fa56a0325e605c2d	argumentation	stb_588_138.apx_2_DC-ST.cnf.xz
+0845	08455b2e1e6fda910989f0481a20f1c3	hashtable-safety	hash_table_find_safety_size_13.cnf.xz
+20ca	20cae5fe475d571da703f89d5da4bb8f	grs-fp-comm	grs-96-32.cnf.xz
