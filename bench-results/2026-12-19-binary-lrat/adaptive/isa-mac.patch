@@ -1,0 +1,47 @@
+--- a/code/main.cpp
++++ b/code/main.cpp
+@@ -1,7 +1,9 @@
+ #include <algorithm>
+ #include <iostream>
+
+-#include <boost/iostreams/device/mapped_file.hpp>
++#include <sys/mman.h>
++#include <fcntl.h>
++#include <unistd.h>
+
+ #include <cstdio>
+
+@@ -23,7 +25,6 @@
+
+
+ class MMFile {
+-    boost::iostreams::mapped_file mf;
+     const char* mbegin = nullptr;
+     size_t msize = 0;
+
+@@ -32,21 +33,13 @@
+     MMFile &operator=(const MMFile&) = delete;
+
+ public:
+-    MMFile(std::string name) : mf() {
+-        boost::iostreams::mapped_file_params params;
+-        params.path = name;
+-        //params.length = 512; // default: complete file
+-        //params.new_file_size = pow(1024, 2); // 1 MB
+-        params.flags = boost::iostreams::mapped_file::mapmode::readonly;
+-
+-        mf.open(params);
+-
+-        mbegin = mf.const_data();
+-        msize = mf.size();
++    MMFile(std::string name) {
++        int fd=open(name.c_str(),O_RDONLY); if(fd<0) abort();
++        msize=lseek(fd,0,SEEK_END); mbegin=(const char*)mmap(nullptr,msize,PROT_READ,MAP_PRIVATE,fd,0); close(fd); if(mbegin==MAP_FAILED) abort();
+     }
+
+     ~MMFile() {
+-        mf.close();
++        munmap((void*)mbegin,msize);
+     }
+
+     inline size_t size() {return msize; }
