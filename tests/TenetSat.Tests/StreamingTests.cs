@@ -216,4 +216,89 @@ public class StreamingTests
         proof[^1] = 0x80;
         Assert.False(Check(proof));
     }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    [InlineData(6)]
+    [InlineData(8)]
+    public void BufferedProofRefillsAtStepBoundaries(int split)
+    {
+        using var d = new TempDir();
+        var formula = d.File("f", "p cnf 1 2\n1 0\n-1 0\n");
+        var final = Gen.ToBinaryLrat("64 1 0 1 0\n65 0 64 2 0\n");
+        int offset = (1 << 20) - split;
+        var data = new byte[offset + final.Length];
+        // Short deletions leave complete terminators near the block edge.
+        int i = 0;
+        if ((offset & 1) != 0) { data[i++] = (byte)'d'; data[i++] = 6; data[i++] = 0; }
+        for (; i < offset; i += 2) data[i] = (byte)'d';
+        final.CopyTo(data, offset);
+        CheckResult Check() => LratChecker.Check(formula, d.File("p", data),
+            new CheckOptions { Threads = 1 });
+        Assert.True(Check().Verified);
+        data[^1] = 0x80;
+        Assert.False(Check().Verified);
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(8)]
+    [InlineData(9)]
+    [InlineData(12)]
+    [InlineData(13)]
+    [InlineData(257)]
+    [InlineData(514)]
+    public void PropagationHandlesPaddedTailsAndTrailGrowth(int n)
+    {
+        using var d = new TempDir();
+        var ids = Enumerable.Range(1, n);
+        string units = string.Concat(ids.Select(i => $"{i} 0\n"));
+        string conflict = string.Join(" ", ids.Select(i => -i));
+        var f = d.File("f", $"p cnf {n} {n + 1}\n{units}{conflict} 0\n");
+        bool Check(IEnumerable<int> hints) => LratChecker.Check(f,
+            d.File("p", Gen.ToBinaryLrat($"{n + 2} 0 {string.Join(" ", hints)} 0\n")),
+            new CheckOptions { Threads = 1 }).Verified;
+        Assert.True(Check(ids.Skip(1).Append(n + 1).Append(1)));
+        Assert.False(Check(ids.Skip(2).Append(n + 1).Append(1)));
+    }
+
+    [Theory]
+    [InlineData(63)]
+    [InlineData(64)]
+    [InlineData(8191)]
+    [InlineData(8192)]
+    [InlineData(1048575)]
+    [InlineData(1048576)]
+    [InlineData(134217727)]
+    [InlineData(134217728)]
+    public void PackedHintsRespectIdWidthAndFollowingBytes(int id)
+    {
+        using var d = new TempDir();
+        var formula = d.File("f", "p cnf 1 2\n1 0\n-1 0\n");
+        // Both hints name learned units. The bytes of the second hint
+        // must not contribute to the first, even across a width change.
+        bool Check(int first) => LratChecker.Check(formula, d.File("p",
+            Gen.ToBinaryLrat($"{id} 1 0 1 0\n{id + 1} -1 0 2 0\n{id + 2} 0 {first} {id + 1} 1 2 0\n")),
+            new CheckOptions { Threads = 1 }).Verified;
+        Assert.True(Check(id));
+        Assert.False(Check(id - 1));
+        Assert.False(Check(id + 2));
+    }
+
+    [Fact]
+    public void HintWidthSamplingPreservesTheFirstHintAndTerminator()
+    {
+        using var d = new TempDir();
+        string filler = string.Concat(Enumerable.Repeat("1 0\n", 63));
+        var f = d.File("f", $"p cnf 8 72\n{filler}" +
+            string.Concat(Enumerable.Range(1, 8).Select(i => $"{i} 0\n")) +
+            "-1 -2 -3 -4 -5 -6 -7 -8 0\n");
+        bool Check(int first) => LratChecker.Check(f, d.File("p",
+            Gen.ToBinaryLrat($"73 0 {first} 65 66 67 68 69 70 71 72 0\n")),
+            new CheckOptions { Threads = 1 }).Verified;
+        Assert.True(Check(64));
+        Assert.False(Check(65));
+    }
 }

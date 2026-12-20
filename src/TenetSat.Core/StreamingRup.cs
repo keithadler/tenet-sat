@@ -40,16 +40,34 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Assign(int lit, ref uint zero)
     {
-        if (_count == _trail.Length) Array.Resize(ref _trail, _count * 2);
-        _trail[_count++] = lit;
+        int n = _count;
+        var trail = _trail;
+        if ((uint)n < (uint)trail.Length) trail[n] = lit;
+        else ExtendTrail(lit);
+        _count = n + 1;
         Unsafe.Add(ref zero, lit) = True;
         Unsafe.Add(ref zero, -lit) = 0;
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ExtendTrail(int lit)
+    {
+        Array.Resize(ref _trail, checked(_count * 2));
+        _trail[_count] = lit;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint SumFour(ref uint zero, ref int first, int j) =>
+        (Unsafe.Add(ref zero, Unsafe.Add(ref first, j)) +
+         Unsafe.Add(ref zero, Unsafe.Add(ref first, j + 1))) +
+        (Unsafe.Add(ref zero, Unsafe.Add(ref first, j + 2)) +
+         Unsafe.Add(ref zero, Unsafe.Add(ref first, j + 3)));
 
     // Select once per step. Value-type specialization keeps the choice
     // outside the hot loop, including when learned variables grow the table.
     private readonly struct Direct { }
     private readonly struct Lookahead { }
+    private readonly struct ShortHints { }
     private const int LookaheadMaxVariable = (1 << 17) - 1; // ~1 MiB centered table
 
     private bool Rup<TMode>(ReadOnlySpan<int> clause, ref byte* cursor, byte* end) where TMode : struct
@@ -76,18 +94,20 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
         }
         // Resolve one clause ahead so its lookup can overlap propagation.
         // Keep p just past the current hint for the conflict tail parser.
-        bool ahead = typeof(TMode) == typeof(Lookahead);
-        long entry = ahead ? Resolve(Read(ref p, end)) : 0;
+        bool ahead = typeof(TMode) != typeof(Direct);
+        long entry = ahead ? ReadHint<TMode>(ref p, end) : 0;
         byte* after = p;
         for (long next = 0; ; entry = next, p = after)
         {
             if (!ahead) entry = Resolve(Read(ref after, end));
             if (entry == 0) return false;
-            if (ahead) next = Resolve(Read(ref after, end));
+            if (ahead) next = ReadHint<TMode>(ref after, end);
             else p = after;
             if (entry < 0)
             {
-                uint left = a[mid + ClauseDb.First(entry)], right = a[mid + (int)entry];
+                // ClauseDb tracks both signed literals before packing an inline pair.
+                uint left = Unsafe.Add(ref zero, ClauseDb.First(entry));
+                uint right = Unsafe.Add(ref zero, (int)entry);
                 uint pair = left + right;
                 if (pair == 0) goto Proven;
                 if (pair < True) Assign((int)pair - Bias, ref zero);
@@ -96,15 +116,15 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
             }
             var c = db.View(entry);
             if (c.IsNull) return false;
-            ulong sum = 0;
             int len = c.Length - 1;
-            // Streaming slabs pad to four terms, so the tail needs no branches.
-            ref int first = ref c.Slab![c.Off];
-            for (int j = 0; j < len; j += 4)
-                sum += Unsafe.Add(ref zero, Unsafe.Add(ref first, j + 2)) +
-                       Unsafe.Add(ref zero, Unsafe.Add(ref first, j + 3)) +
-                       Unsafe.Add(ref zero, Unsafe.Add(ref first, j + 4)) +
-                       Unsafe.Add(ref zero, Unsafe.Add(ref first, j + 5));
+            // Each group of eight fits in uint. Accumulate into ulong across
+            // groups and use the existing four-literal padding for the tail.
+            ref int first = ref Unsafe.Add(ref c.Slab![c.Off], 2);
+            ulong sum = 0;
+            int k = 0;
+            for (; k + 4 < len; k += 8)
+                sum += SumFour(ref zero, ref first, k) + SumFour(ref zero, ref first, k + 4);
+            if (k < len) sum += SumFour(ref zero, ref first, k);
             if (sum == 0) goto Proven;
             if (sum >= True)
             {
@@ -129,6 +149,46 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
         }
         cursor = p;
         return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private long ReadShort(ref byte* p, byte* end)
+    {
+        // Common original clauses have positive two-byte hints. Strip
+        // the sign and continuation bits directly, retaining the ID bound.
+        if (BitConverter.IsLittleEndian && end - p >= 2)
+        {
+            uint w = Unsafe.ReadUnaligned<ushort>(p);
+            if ((w & 0x8081) == 0x80)
+            {
+                p += 2;
+                int id = (int)(((w >> 1) & 63) | ((w >> 2) & 0x1fc0));
+                return id < db.MaxId ? db.Lookup(id) : 0;
+            }
+        }
+        return Resolve(Read(ref p, end));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private long ReadHint<TMode>(ref byte* p, byte* end) where TMode : struct
+    {
+        if (typeof(TMode) == typeof(ShortHints)) return ReadShort(ref p, end);
+        // Keep the bytes through the first stop bit. Masking before
+        // packing lets length calculation and ID extraction run independently.
+        if (BitConverter.IsLittleEndian && end - p >= 4)
+        {
+            uint w = Unsafe.ReadUnaligned<uint>(p);
+            uint stops = ~w & 0x80808080u;
+            if (stops != 0 && (w & 1) == 0)
+            {
+                p += 1 + (System.Numerics.BitOperations.TrailingZeroCount(stops) >> 3);
+                w &= stops - 1; // lower bytes are all continuation bytes
+                uint id = ((w >> 1) & 63) | ((w >> 2) & 0x1fc0) |
+                          ((w >> 3) & 0xfe000) | ((w >> 4) & 0x7f00000);
+                return id < db.MaxId ? db.Lookup(id) : 0;
+            }
+        }
+        return Resolve(Read(ref p, end));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -182,25 +242,72 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
         return Read(ref p, end);
     }
 
+    // Sample a prefix periodically without advancing the proof cursor.
+    // Ignore very short prefixes, which give little evidence about width.
+    private static bool PreferShortHints(byte* p, byte* end, bool previous)
+    {
+        int count = 0, pairs = 0;
+        while (count < 64)
+        {
+            byte* start = p;
+            ulong raw = Read(ref p, end);
+            if (raw == 0 || (raw & 1) != 0) break;
+            if (p - start == 2) pairs++;
+            count++;
+        }
+        return count < 8 ? previous : pairs * 2 > count;
+    }
+
     public string? Run(MappedFile proof)
     {
-        const long window = 16L << 20;
+        const int block = 1 << 20;
+        // Small proofs can stay in the initial view.
+        fixed (byte* buffer = proof.Length > block ? new byte[block] : null)
+            return RunBlocks(proof, buffer, block);
+    }
+
+    private string? RunBlocks(MappedFile proof, byte* buffer, int block)
+    {
+        bool preferShort = false;
         long consumed = 0;
         byte* start = proof.Ptr, p = start, end = start + proof.Length;
+        byte* limit = buffer == null ? end : start;
         int[] clause = new int[128];
         long[] hints = new long[256];
         try
         {
-            while (p < end)
+            while (true)
             {
-                // Remap only between complete steps. A long step may exceed the
-                // window and its hints may be reread before the view is released.
-                if (p - start >= window)
+                if (p >= limit)
                 {
                     consumed += p - start;
-                    proof.MapRemaining(consumed);
-                    start = p = proof.Ptr;
-                    end = start + (proof.Length - consumed);
+                    long remaining = proof.Length - consumed;
+                    if (remaining == 0) break;
+                    int size = (int)Math.Min(block, remaining);
+                    proof.ReadExactly(consumed, new Span<byte>(buffer, size));
+                    start = p = buffer;
+                    limit = end = buffer + size;
+                    if (remaining > size)
+                    {
+                        // An addition ends after two zero varints, a deletion
+                        // after one. Ignore zero bytes inside longer encodings.
+                        // Only start steps before both complete terminators.
+                        int zeros = 0;
+                        while (limit > buffer + block / 2)
+                        {
+                            --limit;
+                            if (*limit == 0 && limit[-1] < 128 && ++zeros == 2) break;
+                        }
+                        if (zeros < 2)
+                        {
+                            // Unusually large step. Use the contiguous mapping
+                            // through the next step boundary past half a block.
+                            proof.MapRemaining(consumed);
+                            start = p = proof.Ptr;
+                            end = start + remaining;
+                            limit = start + block / 2;
+                        }
+                    }
                 }
                 int tag = *p++;
                 ulong x;
@@ -231,9 +338,16 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
                 // Only the full checker needs to materialize hints. Both paths
                 // reject references to the newly added clause by ID.
                 db.Add(id, lits);
-                bool ok = db.MaxVariable <= LookaheadMaxVariable
-                    ? Rup<Lookahead>(lits, ref p, end)
-                    : Rup<Direct>(lits, ref p, end);
+                bool ok;
+                if (db.MaxVariable > LookaheadMaxVariable)
+                    ok = Rup<Direct>(lits, ref p, end);
+                else
+                {
+                    if ((Adds & 255) == 0)
+                        preferShort = PreferShortHints(p, end, preferShort);
+                    ok = preferShort ? Rup<ShortHints>(lits, ref p, end)
+                                     : Rup<Lookahead>(lits, ref p, end);
+                }
                 Adds++;
                 if (!ok)
                 {
