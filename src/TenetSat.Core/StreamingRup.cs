@@ -95,13 +95,14 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
         // Resolve one clause ahead so its lookup can overlap propagation.
         // Keep p just past the current hint for the conflict tail parser.
         bool ahead = typeof(TMode) != typeof(Direct);
-        long entry = ahead ? ReadHint<TMode>(ref p, end) : 0;
+        var page = typeof(TMode) == typeof(ShortHints) ? db.ShortHintPage : null;
+        long entry = ahead ? ReadHint<TMode>(ref p, end, page) : 0;
         byte* after = p;
         for (long next = 0; ; entry = next, p = after)
         {
             if (!ahead) entry = Resolve(Read(ref after, end));
             if (entry == 0) return false;
-            if (ahead) next = ReadHint<TMode>(ref after, end);
+            if (ahead) next = ReadHint<TMode>(ref after, end, page);
             else p = after;
             if (entry < 0)
             {
@@ -152,32 +153,20 @@ internal sealed unsafe class StreamingRup(ClauseDb db)
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private long ReadShort(ref byte* p, byte* end)
+    private long ReadHint<TMode>(ref byte* p, byte* end, long[]? page) where TMode : struct
     {
-        // Common original clauses have positive two-byte hints. Strip
-        // the sign and continuation bits directly, retaining the ID bound.
-        if (BitConverter.IsLittleEndian && end - p >= 2)
-        {
-            uint w = Unsafe.ReadUnaligned<ushort>(p);
-            if ((w & 0x8081) == 0x80)
-            {
-                p += 2;
-                int id = (int)(((w >> 1) & 63) | ((w >> 2) & 0x1fc0));
-                return id < db.MaxId ? db.Lookup(id) : 0;
-            }
-        }
-        return Resolve(Read(ref p, end));
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private long ReadHint<TMode>(ref byte* p, byte* end) where TMode : struct
-    {
-        if (typeof(TMode) == typeof(ShortHints)) return ReadShort(ref p, end);
         // Keep the bytes through the first stop bit. Masking before
         // packing lets length calculation and ID extraction run independently.
         if (BitConverter.IsLittleEndian && end - p >= 4)
         {
             uint w = Unsafe.ReadUnaligned<uint>(p);
+            // Slot zero is always empty. A deleted clause also has a
+            // zero entry. For smaller databases use the full ID check.
+            if (typeof(TMode) == typeof(ShortHints) && page != null && (w & 0x8081) == 0x80)
+            {
+                p += 2;
+                return page[((w >> 1) & 63) | ((w >> 2) & 0x1fc0)];
+            }
             uint stops = ~w & 0x80808080u;
             if (stops != 0 && (w & 1) == 0)
             {

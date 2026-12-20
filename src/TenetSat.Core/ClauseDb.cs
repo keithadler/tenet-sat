@@ -153,6 +153,10 @@ public sealed class ClauseDb
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static int First(long h) => (int)(h >> 32) << 1 >> 1;
 
+    // Borrow only for a single streaming step, after Add and before any
+    // deletion. All positive two-byte hints are then strictly older IDs.
+    internal long[]? ShortHintPage => MaxId >= 8192 ? _pages[0] : null;
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal long Lookup(long id)
     {

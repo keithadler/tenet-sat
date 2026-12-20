@@ -301,4 +301,23 @@ public class StreamingTests
         Assert.True(Check(64));
         Assert.False(Check(65));
     }
+
+    [Theory]
+    [InlineData(8191)]
+    [InlineData(8192)]
+    [InlineData(65536)]
+    public void ShortHintPageChecksDeletionsAndCurrentId(int id)
+    {
+        using var d = new TempDir();
+        string filler = string.Concat(Enumerable.Repeat("1 0\n", 63));
+        var f = d.File("f", $"p cnf 8 72\n{filler}" +
+            string.Concat(Enumerable.Range(1, 8).Select(i => $"{i} 0\n")) +
+            "-1 -2 -3 -4 -5 -6 -7 -8 0\n");
+        bool Check(string prefix, int first) => LratChecker.Check(f, d.File("p",
+            Gen.ToBinaryLrat($"{prefix}{id} 0 {first} 65 66 67 68 69 70 71 72 0\n")),
+            new CheckOptions { Threads = 1 }).Verified;
+        Assert.True(Check("", 64));
+        Assert.False(Check("72 d 64 0\n", 64));
+        Assert.False(Check("", id));
+    }
 }
