@@ -6,8 +6,11 @@ namespace TenetSat;
 public sealed class CheckOptions
 {
     public int Threads { get; init; } = Math.Min(Environment.ProcessorCount, 64);
-    /// <summary>Proof bytes per batch. Single-thread binary checking streams individual steps. Large batches mean fewer synchronization points per proof.</summary>
-    public long BatchBytes { get; init; } = 1L << 30;
+    private readonly long? _batchBytes;
+    /// <summary>Explicit batch size for either format. When unset, reads as the text default (1 GiB).
+    /// Multithreaded binary checking defaults to 64 MiB. Binary streaming ignores this option.</summary>
+    public long BatchBytes { get => _batchBytes ?? (1L << 30); init => _batchBytes = value; }
+    internal long BatchSize(bool binary) => binary ? _batchBytes ?? (64L << 20) : BatchBytes;
     /// <summary>
     /// Read text proofs with ordinary file reads into a reused buffer instead of through the
     /// memory map. On many cores, page faults on one shared mapping can make parsing slower
@@ -28,6 +31,8 @@ public sealed class CheckResult
     public bool Binary { get; init; }
     /// <summary>CheckTime includes decoding and clause updates in streaming mode.</summary>
     public bool Streaming { get; init; }
+    /// <summary>Effective batch limit in bytes, or zero for streaming.</summary>
+    public long BatchBytes { get; init; }
     public TimeSpan ParseTime { get; init; }
     public TimeSpan CheckTime { get; init; }
     /// <summary>Time registering additions, stamping deletions and dropping deleted clauses (parallel).</summary>
@@ -118,6 +123,7 @@ public static unsafe class LratChecker
             };
         }
 
+        long batchBytes = Math.Max(1, options.BatchSize(binary));
         long lastId = original, additions = 0, deletions = 0, ratSteps = 0;
         string? failure = null;
         var checkers = new ConcurrentBag<StepChecker>();
@@ -158,7 +164,7 @@ public static unsafe class LratChecker
                 // Binary LRAT has no line breaks to split on, so chunk starts are guessed, the
                 // chunks are parsed in parallel, and each guess is then confirmed against where
                 // the previous chunk really ended. A chunk with a wrong guess is parsed again.
-                long soft = Math.Min(length, offset + Math.Max(1, options.BatchBytes));
+                long soft = Math.Min(length, offset + batchBytes);
                 var starts = new long[pieces + 1];
                 starts[0] = offset;
                 for (int k = 1; k < pieces; k++)
@@ -201,7 +207,7 @@ public static unsafe class LratChecker
                 // buffer that holds the window [offset, windowEnd) shifted so that text[x] is
                 // still file byte x. Only bytes inside the window are ever read.
                 byte* text = start;
-                long want = Math.Min(length, offset + Math.Max(1, options.BatchBytes));
+                long want = Math.Min(length, offset + batchBytes);
                 long windowEnd = length;
                 if (handle is not null)
                 {
@@ -403,7 +409,7 @@ public static unsafe class LratChecker
             Deletions = deletions,
             RatSteps = ratSteps,
             PeakLiveClauses = db.PeakLiveCount,
-            Binary = binary,
+            Binary = binary, BatchBytes = batchBytes,
             ParseTime = parseTime.Elapsed,
             CheckTime = checkTime.Elapsed,
             SequentialTime = sequentialTime.Elapsed,

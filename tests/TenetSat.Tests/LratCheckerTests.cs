@@ -16,6 +16,28 @@ public class LratCheckerTests
 
     private const string XAndNotX = "p cnf 1 2\n1 0\n-1 0\n";
 
+    [Theory]
+    [InlineData(true, 2, null, 64)]
+    [InlineData(true, 2, 1024, 1024)]
+    [InlineData(true, 1, null, 0)]
+    [InlineData(true, 1, 32, 0)]
+    [InlineData(false, 1, null, 1024)]
+    [InlineData(false, 2, null, 1024)]
+    [InlineData(false, 2, 32, 32)]
+    public void BatchSizeByFormat(bool binary, int threads, int? overrideMiB, int expectedMiB)
+    {
+        using var dir = new TempDir();
+        const string proof = "3 0 1 2 0\n";
+        var path = binary ? dir.File("p", Gen.ToBinaryLrat(proof)) : dir.File("p", proof);
+        var options = overrideMiB is int mb
+            ? new CheckOptions { Threads = threads, BatchBytes = (long)mb << 20 }
+            : new CheckOptions { Threads = threads };
+        var result = LratChecker.Check(dir.File("f", XAndNotX), path, options);
+        Assert.True(result.Verified, result.Message);
+        Assert.Equal(binary && threads == 1, result.Streaming);
+        Assert.Equal((long)expectedMiB << 20, result.BatchBytes);
+    }
+
     [Fact]
     public void AcceptsTrivialRefutation() => Assert.True(Verify(XAndNotX, "3 0 1 2 0\n"));
 

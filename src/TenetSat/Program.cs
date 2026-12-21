@@ -19,7 +19,7 @@ try
             // Measured on a 2 x 96-core machine: fastest at 48 to 64 threads, about 2x slower at 192
             // (threads on both processors contend for shared memory). Use --threads to override.
             int threads = Math.Min(Environment.ProcessorCount, 64);
-            long batchMb = 1024;
+            long? batchMb = null;
             bool read = false;
             for (int i = 3; i < args.Length; i++)
             {
@@ -28,9 +28,13 @@ try
                 else if (args[i] == "--read") read = true;
                 else { Console.Error.WriteLine(Usage); return 2; }
             }
-            var r = LratChecker.Check(args[1], args[2], new CheckOptions { Threads = threads, BatchBytes = batchMb << 20, ReadIntoBuffer = read });
+            var options = batchMb is long mb
+                ? new CheckOptions { Threads = threads, BatchBytes = mb << 20, ReadIntoBuffer = read }
+                : new CheckOptions { Threads = threads, ReadIntoBuffer = read };
+            var r = LratChecker.Check(args[1], args[2], options);
             Console.WriteLine($"c format            {(r.Binary ? "binary" : "text")} LRAT");
             Console.WriteLine($"c threads           {threads}");
+            if (r.BatchBytes > 0) Console.WriteLine($"c batch bytes       {r.BatchBytes}");
             Console.WriteLine($"c original clauses  {r.OriginalClauses}");
             Console.WriteLine($"c additions         {r.Additions} ({r.RatSteps} RAT)");
             Console.WriteLine($"c deletion steps    {r.Deletions}");
