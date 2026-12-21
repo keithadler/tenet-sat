@@ -4,9 +4,9 @@
 
 ### Check SAT proofs on every core at once
 
-**A parallel LRAT proof checker.** Check text or binary proofs across multiple cores, or stream a binary proof one step at a time with `--threads 1`.
+**A parallel LRAT proof checker written in C#.** Check text or binary proofs across multiple cores, or stream a binary proof one step at a time with `--threads 1`.
 
-![tests](https://img.shields.io/badge/tests-93%20passing-1f6f43)
+![tests](https://img.shields.io/badge/tests-114%20passing-1f6f43)
 ![real proofs](https://img.shields.io/badge/real%20proofs-77%2F77%20verified-1f6f43)
 ![agrees with cake_lpr](https://img.shields.io/badge/agrees%20with%20cake__lpr-1600%20corrupted%20proofs-1f6f43)
 ![license](https://img.shields.io/badge/license-Apache--2.0-2b3f8f)
@@ -32,6 +32,24 @@ Each step can then answer "was this clause still alive for me?" with a single co
 batch is checked in parallel.
 
 ## Results
+
+### Multicore binary LRAT
+
+On an 8-core Apple M3, tenet-sat checked a **2.61 GB binary proof in 8.43 seconds** with eight threads.
+The previous build took 10.23 seconds on the same proof. Across nine CaDiCaL proofs, looking up the next
+hint early and simplifying unit propagation reduced median wall time on **all nine**.
+
+| Change | Phase time reduction | Wall time reduction | Faster paired runs |
+|---|---:|---:|---:|
+| Decode up to four varint bytes at once | 16.4% parsing | 4.6% | 28/36 |
+| Simplify propagation and look ahead one hint | 17.2% checking | 11.0% | 32/36 |
+
+Each row compares consecutive tenet-sat builds in a separate experiment. Percentages use the geometric
+mean of per-proof median time ratios. Each build ran four times per proof with .NET 11 Native AOT,
+eight threads and 64 MiB batches on a shared Mac. All inputs were RUP-only. The experiments below
+compare tenet-sat with other checkers on earlier builds.
+
+[Raw timings, revisions and reproduction steps](bench-results/2026-12-20-multicore-binary/)
 
 ### Single-thread binary LRAT
 
@@ -115,10 +133,10 @@ error. The proof may be text or binary LRAT; the format is detected.
 | Option | Default | Meaning |
 |---|---|---|
 | `--threads N` | all cores, at most 64 | worker threads. On a 2 x 96-core machine 48 to 64 was fastest and 192 about 2x slower ([details](docs/PERFORMANCE.md#threads)); try a few values on yours |
-| `--batch-mb M` | 1024 | batch size in MiB for text or multithreaded binary proofs. Single-thread binary checks ignore this option |
+| `--batch-mb M` | 64 binary, 1024 text | Batch size in MiB. Single-thread binary checks stream the proof and ignore this option. |
 | `--read` | off | read text proofs with file reads instead of a memory map. No faster in any test here; kept for systems where mapping large files is slow |
 
-For batch checks the `c` lines report `parse`, `register` (adding clauses, stamping deletions, dropping deleted
+For batch checks, `c batch bytes` reports the effective batch limit. The other `c` lines report `parse`, `register` (adding clauses, stamping deletions, dropping deleted
 clauses), `check`, `sequential` (per-batch bookkeeping on one thread) and `cnf` (loading the formula), then
 garbage-collector counts and pause time. Wall-clock time also includes starting the process and returning memory
 at exit, about 0.3 to 0.7 s on the largest proofs.
@@ -165,14 +183,21 @@ IDs use the general step checker within the same stream. Buffers grow with the s
 reuse storage after every clause in a slab has been deleted. The CLI reports decoding and registration as part
 of the streaming check time.
 
-Text proofs and multithreaded binary proofs use batches (1 GiB by default). Each batch goes through four phases.
+Text proofs default to 1 GiB batches and multithreaded binary proofs to 64 MiB. The binary parser
+decodes short integers from a four-byte window when enough bytes remain. Longer encodings and file
+tails use the bounds-checked byte reader. Each batch goes through four phases.
 
 1. **Parse**, in parallel. Text proofs are split at line boundaries. Binary proofs have none, so chunk starts are guessed and then confirmed.
 2. **Register.** Additions go into the clause store, and each deleted clause is stamped with the index of the earliest step that deletes it. Parallel: clause IDs are distinct, and because IDs increase through the proof, "was this clause added before this deletion" is a comparison of IDs.
 3. **Check** every addition in parallel. A step reads only the clauses its hints name, so steps are independent. The stamp tells a step whether a hint was deleted before it.
 4. **Delete** the clauses the batch removed, in parallel.
 
-Memory is the live clause set plus one batch.
+During checking, each worker looks up the next positive hint while processing the current one.
+A conflict ends propagation before any unused hint affects the verdict. Two bit masks track which
+bits are set and clear across unassigned literals. If a bit occurs in both masks, at least two
+distinct literals are unassigned. Repeated copies of the same literal still count as one.
+
+Memory includes the live clause set, batch buffers and resident mapped pages.
 
 Clauses are not separate objects. Each parse chunk writes its clauses back to back into one large int array
 (a slab), and the clause store keeps 64-bit handles (slab, offset), so the .NET garbage collector sees a few
@@ -186,7 +211,7 @@ more time than parsing.
 
 - Every hint must be a clause that is live at that step and is unit, falsified or satisfied under the current
   assignment. A satisfied hint adds nothing and is skipped, as lrat-check, lrat-trim and cake_lpr do: CaDiCaL
-  proofs contain such hints (one of 77 real proofs here did). A hint with two unassigned literals and no true one
+  proofs contain such hints (one of 77 real proofs here did). A hint with two distinct unassigned literals and no true one
   rejects the step.
 - Addition IDs must strictly increase (true of drat-trim, lrat-trim and CaDiCaL output). A step that repeats an
   earlier ID is rejected; cake_lpr instead lets the new clause replace the old one.
@@ -201,9 +226,10 @@ more time than parsing.
 dotnet test -c Release
 ```
 
-The 93 tests include an independent reference checker, parallel CNF parsing, and 500 comparisons between
+The 114 tests include an independent reference checker, parallel CNF parsing, and 500 comparisons between
 streaming and batch verification. Streaming tests cover long clauses, sparse variables, deletions, RAT,
-truncated proofs and overflowing varints. Both native checkers also returned the expected verdicts on
+truncated proofs and overflowing varints. Tests also cover format-specific batch defaults, duplicate
+literals and unused hints after a conflict. In the earlier single-thread benchmark, both native checkers returned the expected verdicts on
 [56 additional cases](bench-results/2026-12-19-binary-lrat/page/check_page.csv).
 
 `scripts/fuzz_vs_cake_lpr.py` (text) and `scripts/fuzz_binary_vs_cake_lpr.py` (binary) compare against cake_lpr on
