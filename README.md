@@ -33,6 +33,21 @@ batch is checked in parallel.
 
 ## Results
 
+### How tenet-sat compares
+
+These head-to-head results use earlier builds, before the latest decoder and propagation changes.
+The multicore runs compare parallel tenet-sat with sequential checkers.
+
+| Workload | Wall time | Where another checker had an advantage |
+|---|---|---|
+| [Binary LRAT on Apple M3](bench-results/2026-12-20-multicore-binary/m3/), 8 threads and 64 MiB batches | tenet-sat had lower medians on 9/9 proofs, with a 1.82× geometric mean speedup over LRAT-ISA | LRAT-ISA used less peak memory on all nine and fewer total CPU seconds. |
+| [Binary LRAT on one thread](#single-thread-binary-lrat), six pairs per proof | tenet-sat had lower medians on 8/9 proofs | LRAT-ISA won on `3ff1` at 2.403 s versus 2.530 s. In a separate three-round run, it won on `2ef0` instead. |
+| [Text LRAT on AWS](#multicore-text-lrat), 64 threads | tenet-sat finished first on all six proofs against lrat-trim, lrat-check and cake_lpr | On [one core](docs/PERFORMANCE.md#one-core), lrat-trim beat tenet-sat on four of six. |
+
+The AWS comparison used the best of three tenet-sat runs and one run per sequential checker.
+For applications that require a formally verified checker, LRAT-ISA and cake_lpr provide that assurance.
+Tenet-sat has no formal verification.
+
 ### Multicore binary LRAT
 
 On an 8-core Apple M3, tenet-sat checked a **2.61 GB binary proof in 8.43 seconds** with eight threads.
@@ -110,7 +125,7 @@ The table shows the best of three runs for tenet-sat and one run for each sequen
 - **Correct on the same data.** All 77 proofs generated verify with tenet-sat (at 1 and 64 threads), lrat-check,
   lrat-trim and cake_lpr. On 1,600 deliberately corrupted proofs (600 text, 1,000 binary), tenet-sat never accepted
   one that cake_lpr rejected; the only differences are repeated clause IDs, which tenet-sat rejects by rule.
-- **The speed comes from cores.** On one core tenet-sat is about as fast as lrat-trim, at worst half as fast.
+- **The speed comes from cores.** On one core, lrat-trim was faster on `036b`, `abe8`, `65b1` and `953e`. Tenet-sat was faster on `bc7d` and `e5a7`.
 - **It is fastest at 48 to 64 threads** on this two-processor machine and slower at 192.
 
 Method, scaling tables, what each optimization bought, and the limits: **[docs/PERFORMANCE.md](docs/PERFORMANCE.md)**.
