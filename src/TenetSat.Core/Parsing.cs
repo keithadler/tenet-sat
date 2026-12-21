@@ -1,3 +1,6 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
+
 namespace TenetSat;
 
 /// <summary>A run of parsed proof steps. Additions carry a clause; deletions carry null.</summary>
@@ -419,6 +422,29 @@ internal static unsafe class LratTextParser
 /// </summary>
 internal static unsafe class LratBinaryParser
 {
+    // Decode up to four bytes from the mapped proof. A step can span chunks,
+    // so the safe read limit is the file end, not the chunk's soft end.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool ReadVarint(ref byte* p, byte* end, out ulong value)
+    {
+        if (BitConverter.IsLittleEndian && end - p >= 4)
+        {
+            uint word = Unsafe.ReadUnaligned<uint>(p);
+            uint stops = ~word & 0x80808080u;
+            if (stops != 0)
+            {
+                p += 1 + (BitOperations.TrailingZeroCount(stops) >> 3);
+                // Below the first stop bit, stops - 1 is all ones. Any
+                // higher set bits coincide with zero bits in word.
+                word &= stops - 1;
+                value = (word & 0x7f) | ((word >> 1) & 0x3f80) |
+                        ((word >> 2) & 0x1fc000) | ((word >> 3) & 0xfe00000);
+                return true;
+            }
+        }
+        return Scan.ReadVarint(ref p, end, out value);
+    }
+
     public static bool LooksBinary(byte* p, long length)
     {
         long n = Math.Min(length, 4096);
@@ -457,7 +483,7 @@ internal static unsafe class LratBinaryParser
             {
                 while (true)
                 {
-                    if (!Scan.ReadVarint(ref p, end, out ulong u) || (u & 1) != 0) return Fail(chunk, fileStart, p, end);
+                    if (!ReadVarint(ref p, end, out ulong u) || (u & 1) != 0) return Fail(chunk, fileStart, p, end);
                     if (u == 0) break;
                     chunk.AddRef((long)(u >> 1));
                 }
@@ -465,18 +491,18 @@ internal static unsafe class LratBinaryParser
             }
             else if (tag == (byte)'a')
             {
-                if (!Scan.ReadVarint(ref p, end, out ulong uid) || (uid & 1) != 0 || uid == 0) return Fail(chunk, fileStart, p, end);
+                if (!ReadVarint(ref p, end, out ulong uid) || (uid & 1) != 0 || uid == 0) return Fail(chunk, fileStart, p, end);
                 int off = chunk.Lits.Begin();
                 while (true)
                 {
-                    if (!Scan.ReadVarint(ref p, end, out ulong u) || (u >> 1) > Scan.MaxVar) return Fail(chunk, fileStart, p, end);
+                    if (!ReadVarint(ref p, end, out ulong u) || (u >> 1) > Scan.MaxVar) return Fail(chunk, fileStart, p, end);
                     if (u == 0) break;
                     int v = (int)(u >> 1);
                     chunk.Lits.Push((u & 1) != 0 ? -v : v);
                 }
                 while (true)
                 {
-                    if (!Scan.ReadVarint(ref p, end, out ulong u)) return Fail(chunk, fileStart, p, end);
+                    if (!ReadVarint(ref p, end, out ulong u)) return Fail(chunk, fileStart, p, end);
                     if (u == 0) break;
                     long h = (long)(u >> 1);
                     chunk.AddRef((u & 1) != 0 ? -h : h);

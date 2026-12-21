@@ -56,15 +56,17 @@ public class StreamingTests
         Assert.True(r.Streaming);
     }
 
-    [Fact]
-    public void RejectsEveryTruncationOfFinalStep()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void RejectsEveryTruncationOfFinalStep(int threads)
     {
         using var d = new TempDir();
         var f = d.File("f", "p cnf 1 2\n1 0\n-1 0\n");
         byte[] proof = Gen.ToBinaryLrat("4095 0 1 2 0\n");
         for (int i = 0; i < proof.Length; i++)
             Assert.False(LratChecker.Check(f, d.File("p", proof[..i]),
-                new CheckOptions { Threads = 1 }).Verified);
+                new CheckOptions { Threads = threads }).Verified);
     }
 
     [Fact]
@@ -91,14 +93,16 @@ public class StreamingTests
         Assert.Equal(1, r.RatSteps);
     }
 
-    [Fact]
-    public void RejectsOverflowAfterConflict()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void RejectsOverflowAfterConflict(int threads)
     {
         using var d = new TempDir();
         var bytes = Gen.ToBinaryLrat("3 0 1 2 0\n");
         byte[] malformed = [..bytes[..^1], ..Enumerable.Repeat((byte)128, 9), 2, 0];
         var r = LratChecker.Check(d.File("f", "p cnf 1 2\n1 0\n-1 0\n"),
-            d.File("p", malformed), new CheckOptions { Threads = 1 });
+            d.File("p", malformed), new CheckOptions { Threads = threads });
         Assert.False(r.Verified);
     }
 
@@ -279,12 +283,15 @@ public class StreamingTests
         var formula = d.File("f", "p cnf 1 2\n1 0\n-1 0\n");
         // Both hints name learned units. The bytes of the second hint
         // must not contribute to the first, even across a width change.
-        bool Check(int first) => LratChecker.Check(formula, d.File("p",
+        bool Check(int first, int threads) => LratChecker.Check(formula, d.File("p",
             Gen.ToBinaryLrat($"{id} 1 0 1 0\n{id + 1} -1 0 2 0\n{id + 2} 0 {first} {id + 1} 1 2 0\n")),
-            new CheckOptions { Threads = 1 }).Verified;
-        Assert.True(Check(id));
-        Assert.False(Check(id - 1));
-        Assert.False(Check(id + 2));
+            new CheckOptions { Threads = threads }).Verified;
+        foreach (int threads in new[] { 1, 2 })
+        {
+            Assert.True(Check(id, threads));
+            Assert.False(Check(id - 1, threads));
+            Assert.False(Check(id + 2, threads));
+        }
     }
 
     [Fact]
