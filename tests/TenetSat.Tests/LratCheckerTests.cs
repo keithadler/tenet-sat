@@ -71,6 +71,40 @@ public class LratCheckerTests
     public void RejectsNonUnitHint() =>
         Assert.False(Verify("p cnf 2 3\n1 2 0\n-1 2 0\n-2 0\n", "4 0 1 3 0\n"));
 
+    [Theory]
+    [InlineData("2 2", "-2", true)]
+    [InlineData("-2 -2 -2", "2", true)]
+    [InlineData("-2 -2", "-2", false)]
+    [InlineData("2 -2", "-2", false)]
+    [InlineData("2 3 2", "-3", false)]
+    [InlineData("-2 -3 -2", "2", false)]
+    [InlineData("-1 2 -1 2", "-2", true)]
+    public void PropagateDistinguishesRepeatedAndDistinctFreeLiterals(string hint, string last, bool expected)
+    {
+        // Hint 1 fixes variable 1. Hint 2 must force the opposite of hint 3.
+        string cnf = $"p cnf 3 3\n1 0\n{hint} 0\n{last} 0\n";
+        Assert.Equal(expected, Verify(cnf, "4 0 1 2 3 0\n"));
+    }
+
+    [Fact]
+    public void SatisfiedHintWithTwoFreeLiteralsIsSkipped() =>
+        Assert.True(Verify("p cnf 3 3\n1 0\n2 -3 1 0\n-1 0\n", "4 0 1 2 3 0\n"));
+
+    [Theory]
+    [InlineData("1 2 5", true)]    // Conflict before the self-reference.
+    [InlineData("1 5 2", false)]   // The same reference must fail when reached.
+    [InlineData("1 2 3", true)]    // Missing earlier ID after conflict.
+    [InlineData("1 3 2", false)]
+    public void LookaheadOnlyValidatesConsumedHints(string hints, bool expected)
+    {
+        using var dir = new TempDir();
+        var cnf = dir.File("f", XAndNotX);
+        var proof = $"5 0 {hints} 0\n";
+        var options = new CheckOptions { Threads = 2 };
+        Assert.Equal(expected, LratChecker.Check(cnf, dir.File("text", proof), options).Verified);
+        Assert.Equal(expected, LratChecker.Check(cnf, dir.File("bin", Gen.ToBinaryLrat(proof)), options).Verified);
+    }
+
     // A hint that is already satisfied adds nothing and is skipped, as lrat-check, lrat-trim
     // and cake_lpr do. CaDiCaL wrote one into a real 2.1 GB proof (SAT Competition 2023).
     [Fact]

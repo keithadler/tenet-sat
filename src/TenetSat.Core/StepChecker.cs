@@ -80,34 +80,28 @@ internal sealed class StepChecker
         return c;
     }
 
-    private Hint Propagate(long hintId, long stepId, int stepIndex)
+    private Hint Propagate(long hintId, Clause c)
     {
-        var c = LiveAt(hintId, stepId, stepIndex);
         if (c.IsNull) { Error = $"hint {hintId} is not a live clause"; return Hint.Bad; }
-        // Branchless: every hint has one unassigned literal at an unpredictable position, so a
-        // branch on "unassigned" mispredicted about once per hint. Masks are -1 (yes) or 0 (no).
-        int unit = 0;     // the first unassigned literal
-        int twoFree = 0;  // -1 once a second, different unassigned literal is seen
-        int sat = 0;      // -1 once a true literal is seen
-        int len = c.Length;
-        for (int k = 1; k < len; k++)
+        // Accumulate the bits present and absent in unassigned literals.
+        // A bit in both masks means two distinct literals differ there.
+        // Repeated copies of one literal still make a unit, including negatives.
+        int ones = 0, zeros = 0, sat = 0;
+        var literals = c.Slab!.AsSpan(c.Off + 2, c.Length - 1);
+        foreach (int l in literals)
         {
-            int l = c[k];
-            int x = ValueOf(Var(l));                       // 0, 1 or 2
-            int free = (x - 1) >> 31;                      // x == 0
-            int d = x ^ TrueValue(l);                      // 0 iff l is true; 0..3
-            sat |= (d - 1) >> 31;
-            int haveUnit = (unit | -unit) >> 31;           // unit != 0
-            int diff = unit ^ l;
-            twoFree |= free & haveUnit & ((diff | -diff) >> 31);
-            unit |= l & free & ~haveUnit;
+            int x = ValueOf(Var(l));
+            int free = (x - 1) >> 31; // all bits set only when unassigned
+            ones |= l & free;
+            zeros |= ~l & free;
+            sat |= ((x ^ TrueValue(l)) - 1) >> 31;
         }
-        // A satisfied hint adds nothing; skipping it cannot help a step pass. It wins over
-        // twoFree, as when the loop returned at the first true literal.
+        // Satisfaction takes precedence even when other literals are free.
         if (sat != 0) return Hint.Satisfied;
-        if (twoFree != 0) { Error = $"hint {hintId} is not unit"; return Hint.Bad; }
-        if (unit == 0) return Hint.Conflict;
-        Assign(unit);
+        if ((ones & zeros) != 0) { Error = $"hint {hintId} is not unit"; return Hint.Bad; }
+        // Literals are nonzero, so no set bits means every literal was false.
+        if (ones == 0) return Hint.Conflict;
+        Assign(ones);
         return Hint.Unit;
     }
 
@@ -124,9 +118,15 @@ internal sealed class StepChecker
         }
 
         int i = 0;
+        // Clause liveness is fixed for this step. Resolve the next lookup
+        // early, but only validate it if the current hint did not conflict.
+        Clause next = hints.Length > 0 && hints[0] > 0 ? LiveAt(hints[0], id, stepIndex) : default;
         for (; i < hints.Length && hints[i] > 0; i++)
         {
-            switch (Propagate(hints[i], id, stepIndex))
+            var current = next;
+            if (i + 1 < hints.Length && hints[i + 1] > 0)
+                next = LiveAt(hints[i + 1], id, stepIndex);
+            switch (Propagate(hints[i], current))
             {
                 case Hint.Conflict: return true;
                 case Hint.Bad: return false;
@@ -177,7 +177,7 @@ internal sealed class StepChecker
             for (; i < hints.Length && hints[i] > 0; i++)
             {
                 if (conflict) continue;
-                switch (Propagate(hints[i], id, stepIndex))
+                switch (Propagate(hints[i], LiveAt(hints[i], id, stepIndex)))
                 {
                     case Hint.Conflict: conflict = true; break;
                     case Hint.Bad: return false;
